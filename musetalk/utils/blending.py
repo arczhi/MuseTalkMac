@@ -15,82 +15,107 @@ def get_crop_box(box, expand):
 
 def face_seg(image, mode="raw", fp=None):
     """
-    对图像进行面部解析，生成面部区域的掩码。
+    Run face parsing and produce a mask for the face region.
 
     Args:
-        image (PIL.Image): 输入图像。
+        image (PIL.Image): input image.
 
     Returns:
-        PIL.Image: 面部区域的掩码图像。
+        PIL.Image: mask of the face region.
     """
-    seg_image = fp(image, mode=mode)  # 使用 FaceParsing 模型解析面部
+    seg_image = fp(image, mode=mode)  # run the FaceParsing model
     if seg_image is None:
-        print("error, no person_segment")  # 如果没有检测到面部，返回错误
+        print("error, no person_segment")  # no face was parsed
         return None
 
-    seg_image = seg_image.resize(image.size)  # 将掩码图像调整为输入图像的大小
+    seg_image = seg_image.resize(image.size)  # resize the mask back to the input size
     return seg_image
 
 
 def get_image(image, face, face_box, upper_boundary_ratio=0.5, expand=1.5, mode="raw", fp=None):
     """
-    将裁剪的面部图像粘贴回原始图像，并进行一些处理。
+    Paste the generated face back onto the original frame and blend it in.
 
     Args:
-        image (numpy.ndarray): 原始图像（身体部分）。
-        face (numpy.ndarray): 裁剪的面部图像。
-        face_box (tuple): 面部边界框的坐标 (x, y, x1, y1)。
-        upper_boundary_ratio (float): 用于控制面部区域的保留比例。
-        expand (float): 扩展因子，用于放大裁剪框。
-        mode: 融合mask构建方式 
+        image (numpy.ndarray): original frame (body and background).
+        face (numpy.ndarray): generated face crop.
+        face_box (tuple): face box as (x, y, x1, y1).
+        upper_boundary_ratio (float): how much of the crop is driven by the new face.
+        expand (float): expansion factor for the paste region.
+        mode: how the blending mask is built (raw or jaw). 
 
     Returns:
-        numpy.ndarray: 处理后的图像。
+        numpy.ndarray: blended frame.
     """
-    # 将 numpy 数组转换为 PIL 图像
-    body = Image.fromarray(image[:, :, ::-1])  # 身体部分图像(整张图)
-    face = Image.fromarray(face[:, :, ::-1])  # 面部图像
+    # numpy -> PIL
+    body = Image.fromarray(image[:, :, ::-1])  # full frame
+    face = Image.fromarray(face[:, :, ::-1])  # generated face
 
-    x, y, x1, y1 = face_box  # 获取面部边界框的坐标
-    crop_box, s = get_crop_box(face_box, expand)  # 计算扩展后的裁剪框
-    x_s, y_s, x_e, y_e = crop_box  # 裁剪框的坐标
-    face_position = (x, y)  # 面部在原始图像中的位置
+    x, y, x1, y1 = face_box  # face box
+    crop_box, s = get_crop_box(face_box, expand)  # expanded paste region
+    x_s, y_s, x_e, y_e = crop_box  # paste region bounds
+    face_position = (x, y)  # face position in the frame
 
-    # 从身体图像中裁剪出扩展后的面部区域（下巴到边界有距离）
+    # crop the expanded face region from the frame
     face_large = body.crop(crop_box)
         
-    ori_shape = face_large.size  # 裁剪后图像的原始尺寸
+    ori_shape = face_large.size  # size of the expanded crop
 
-    # 对裁剪后的面部区域进行面部解析，生成掩码
+    # parse the expanded crop to build the mask
     mask_image = face_seg(face_large, mode=mode, fp=fp)
     
-    mask_small = mask_image.crop((x - x_s, y - y_s, x1 - x_s, y1 - y_s))  # 裁剪出面部区域的掩码
+    mask_small = mask_image.crop((x - x_s, y - y_s, x1 - x_s, y1 - y_s))  # keep only the face part of the mask
     
-    mask_image = Image.new('L', ori_shape, 0)  # 创建一个全黑的掩码图像
-    mask_image.paste(mask_small, (x - x_s, y - y_s, x1 - x_s, y1 - y_s))  # 将面部掩码粘贴到全黑图像上
+    mask_image = Image.new('L', ori_shape, 0)  # start from an all-black mask
+    mask_image.paste(mask_small, (x - x_s, y - y_s, x1 - x_s, y1 - y_s))  # paste the face mask into it
     
     
-    # 保留面部区域的上半部分（用于控制说话区域）
+    # keep the speaking part of the face only
     width, height = mask_image.size
-    top_boundary = int(height * upper_boundary_ratio)  # 计算上半部分的边界
-    modified_mask_image = Image.new('L', ori_shape, 0)  # 创建一个新的全黑掩码图像
-    modified_mask_image.paste(mask_image.crop((0, top_boundary, width, height)), (0, top_boundary))  # 粘贴上半部分掩码
+    top_boundary = int(height * upper_boundary_ratio)  # boundary between generated and original pixels
+    # The old code cut the mask with a hard horizontal edge, which left a
+    # visible line across the face; a short vertical ramp feathers it instead.
+    mask_np = np.asarray(mask_image, dtype=np.float32)
+    ramp_h = max(8, int(height * 0.12))
+    rows = np.arange(height, dtype=np.float32)
+    ramp = np.clip((rows - (top_boundary - ramp_h)) / float(2 * ramp_h), 0.0, 1.0)
+    mask_np = mask_np * ramp[:, None]
+    modified_mask_image = Image.fromarray(mask_np.astype(np.uint8))
     
     
-    # 对掩码进行高斯模糊，使边缘更平滑
-    blur_kernel_size = int(0.05 * ori_shape[0] // 2 * 2) + 1  # 计算模糊核大小
-    mask_array = cv2.GaussianBlur(np.array(modified_mask_image), (blur_kernel_size, blur_kernel_size), 0)  # 高斯模糊
+    # blur the mask so the seam is soft
+    blur_kernel_size = int(0.05 * ori_shape[0] // 2 * 2) + 1  # blur kernel
+    mask_array = cv2.GaussianBlur(np.array(modified_mask_image), (blur_kernel_size, blur_kernel_size), 0)
     #mask_array = np.array(modified_mask_image)
-    mask_image = Image.fromarray(mask_array)  # 将模糊后的掩码转换回 PIL 图像
+    mask_image = Image.fromarray(mask_array)  # back to PIL
     
-    # 将裁剪的面部图像粘贴回扩展后的面部区域
+    # The generated crop and the source frame usually differ slightly in tone,
+    # which makes the pasted patch visible. Match the generated region to the
+    # original in LAB space (statistics taken inside the mask only) first.
+    face_np = np.array(face)
+    ref_np = np.array(body.crop((x, y, x1, y1)))
+    if face_np.shape[:2] == ref_np.shape[:2] and mask_np.shape[:2] == face_np.shape[:2]:
+        use = mask_np > 20
+        if use.sum() > 1000:
+            face_lab = cv2.cvtColor(face_np, cv2.COLOR_RGB2LAB).astype(np.float32)
+            ref_lab = cv2.cvtColor(ref_np, cv2.COLOR_RGB2LAB).astype(np.float32)
+            for c in range(3):
+                src = face_lab[..., c][use]
+                dst = ref_lab[..., c][use]
+                src_std = float(src.std()) or 1.0
+                scale = float(dst.std()) / src_std
+                scale = min(max(scale, 0.7), 1.4)
+                face_lab[..., c] = (face_lab[..., c] - src.mean()) * scale + dst.mean()
+            face = Image.fromarray(np.clip(cv2.cvtColor(face_lab, cv2.COLOR_LAB2RGB), 0, 255).astype(np.uint8))
+
+    # paste the generated face into the expanded crop
     face_large.paste(face, (x - x_s, y - y_s, x1 - x_s, y1 - y_s))
     
     body.paste(face_large, crop_box[:2], mask_image)
     
-    body = np.array(body)  # 将 PIL 图像转换回 numpy 数组
+    body = np.array(body)  # PIL -> numpy
 
-    return body[:, :, ::-1]  # 返回处理后的图像（BGR 转 RGB）
+    return body[:, :, ::-1]  # return BGR (the frame is stored BGR)
 
 
 def get_image_blending(image, face, face_box, mask_array, crop_box):

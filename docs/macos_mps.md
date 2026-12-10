@@ -44,47 +44,65 @@ There is no CUDA on this machine, so everything runs on the MPS backend or on CP
 
 ## Speed work
 
-| Stage | Before | After | Speed-up |
-| --- | --- | --- | --- |
-| Face detection, 724 frames @ 720×1280 | 496 s (per-frame SFD, full resolution) | 47 s (half-resolution, detect every 3rd frame, interpolate) | ~10.5× |
-| UNet/VAE inference | batch 4 | batch 8 | ~1.2–1.3× |
-| End-to-end, 30 s clip (722 frames) | ~18 min | ~9.8 min | ~1.8× |
-| End-to-end, 8 s clip (192 frames) | — | 2 min 27 s (including model load) | reference point |
+Reference measurements on the target machine (M5, 32 GB, macOS 26, torch 2.15 MPS).
+Clip: 241 frames, 720x1280, 10 s, `--version v15`.
 
-Detection details: detection runs at `DET_SCALE = 0.5` (box mapped back to full
-resolution), `DET_STEP = 3` (interpolate the skipped frames), `DET_BATCH = 1`
-(single-image calls measured faster than batched calls on this machine). Missed
-detections are interpolated from neighbouring frames instead of being dropped.
+| Stage | Before this round | After | Speed-up |
+| --- | --- | --- | --- |
+| VAE latent encode, 241 crops | 44.2 s (fp32, one crop per call) | 23.6 s (fp16, chunked) | 1.9x |
+| UNet + VAE decode, 241 frames | 109 s (fp32, batch 8) | 37.1 s (fp16, batch 8) | 2.9x |
+| End-to-end, 241 frames | ~240 s | 122 s | ~2.0x |
+| Face detection, 724 frames @ 720x1280 | 496 s (per-frame SFD, full resolution) | 47 s (half-resolution, every 3rd frame) | ~10.5x |
+
+Details:
+
+- `torch.inference_mode()` replaces `torch.no_grad()`; on MPS this alone accounts for a
+  large part of the loop speed-up.
+- fp16 for UNet, VAE and Whisper (default on MPS, `--precision` / `--vae_precision`
+  override it). This roughly doubles throughput and halves the weight resident set.
+- Face crops are encoded in chunks (`--encode_batch`, default 8) instead of one per call,
+  with both the masked and the reference pass batched.
+- `--batch_size` defaults to 0 (auto). On this machine 16 frames per batch is no faster
+  than 8 while the MPS high-water mark grows by ~4 GiB, so auto picks 8 for >= 24 GB and
+  4 below that.
+- `torch.mps.empty_cache()` runs after every batch: without it the allocator high-water
+  mark keeps climbing, the job starts paging and throughput collapses from ~0.3 s to
+  ~9 s per frame.
 
 ## Memory footprint
 
-Measured on the reference machine with `/usr/bin/time -l` (8 s clip, 192 frames,
-720x1280). "Peak footprint" is the macOS figure that includes MPS allocations;
-"max RSS" is the resident part.
+`/usr/bin/time -l`, same 241-frame clip. "Peak footprint" includes MPS allocations,
+`[mem]` lines printed by the script report the driver allocation directly.
 
-| Run | Batch | Wall time | Max RSS | Peak footprint |
-| --- | --- | --- | --- | --- |
-| 192 frames | 8 | 138 s | 2.7 GB | 12.3 GB |
-| 192 frames | 4 | 165 s | 5.0 GB | 12.3 GB |
+| Run | Max RSS | Peak footprint | Driver alloc after load |
+| --- | --- | --- | --- |
+| fp32, batch 8 (before) | 5.0 GB | 12.6 GB | 7.2 GiB |
+| fp16, batch 8 (now) | 8.1 GB | 8.3 GB | 4.2 GiB |
 
-Weights are ~3.6 GB (UNet 3.2 GB fp32 + sd-vae + whisper), so the footprint is
-dominated by the model, not by the batch size: batch 8 is ~17% faster than batch 4
-at the same peak. On unified-memory machines the MPS pool competes with the OS, so
-`scripts/inference.py` caps batch 8 down to 4 when total RAM is below 24 GB
-(`[mem guard]` is printed). Long clips also hold every decoded frame in RAM
-(720x1280 RGB ≈ 2.6 MB/frame, i.e. ~1.9 GB for 724 frames), keep that in mind on
-16 GB machines.
+- The checkpoint is now loaded on the host (`map_location="cpu"`) and only then moved to
+  MPS. Loading it straight onto the device used to leave a second full-size copy cached in
+  the allocator, which is why the resident weights dropped from 7.2 to 4.2 GiB.
+- Half precision halves the weight footprint again (UNet is 1.8 GiB instead of 3.6 GiB),
+  and the fp16 VAE activations keep the latent stage at ~4.3 GiB instead of ~7.3 GiB.
+- Long clips still hold every decoded frame in RAM (720x1280 RGB is ~2.6 MB per frame),
+  which is the dominant resident cost for 30 s+ footage.
 
 ## Quality notes
 
-- Model weights, precision (fp32) and the UNet/VAE configuration are unchanged.
-- The temporal median filter and the 10% upward box expansion are kept, so the mouth
-  region is placed as before.
-- Sampling every 3rd frame for detection is safe for talking-head footage: the box moves
-  slowly and is interpolated plus smoothed; a still-visible 8 s clip was used to verify
-  that lip sync and blending quality are unaffected.
-- Optional future step: run VAE/UNet in fp16 on MPS for another estimated 30–40% speed-up,
-  at the cost of slight visual difference.
+- fp16 output was compared against the fp32 reference on the same 241 frames: mean PSNR
+  45.7 dB, worst frame 44.3 dB, so the precision change is not visible.
+- Fixed a regression in the batched latent encoder: the half mask must be applied in
+  0..1 image space *before* normalisation. Applying it afterwards left the covered area at
+  mid grey instead of black, and the U-Net simply kept that patch, so whole frames came
+  out with a flat grey lower face.
+- Blending now feathers the jaw mask with a short vertical ramp instead of cutting it with
+  a hard horizontal edge, and matches the generated region to the source frame in LAB
+  space before pasting. Both remove the visible patch border around the mouth.
+- Bounding boxes are refined with dense detections around fast-motion frames (head turns)
+  and the temporal median filter uses a shorter window while the head is moving, so the
+  crop no longer trails the face during a turn. Static segments keep the long window.
+- If the audio is a frame or two shorter than the video, the last audio chunk is repeated
+  instead of leaving a duplicated image at the tail, so no frame is frozen at the end.
 
 ## Usage
 
@@ -107,4 +125,6 @@ task_0:
 ```
 
 Output is written to `<result_dir>/<version>/<video_basename>_<audio_basename>.mp4`.
-Expect roughly 0.45–0.55 s per output frame on an M5 with `--batch_size 8`.
+Expect roughly 0.15 s per output frame for the UNet/VAE stage (about 6.7 frames/s) and
+about 0.5 s per frame end-to-end including detection, blending and encoding on an M5
+with the default fp16 settings.

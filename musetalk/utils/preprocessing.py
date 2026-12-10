@@ -8,7 +8,10 @@ The original pipeline relies on DWPose (mmpose/mmcv) to refine the face box with
 3. detects on every ``detect_step`` frames at ``detect_scale`` resolution and
    reconstructs the per-frame boxes by linear interpolation;
 4. interpolates over any missed detection (no placeholder boxes are emitted);
-5. applies a temporal median filter to remove per-frame jitter.
+5. refines the box with dense detections over fast-motion segments, so the
+   crop keeps up with head turns instead of lagging behind them;
+6. applies a motion-adaptive temporal median filter to remove per-frame jitter
+   without smearing the box while the head is rotating.
 """
 import pickle
 
@@ -26,6 +29,10 @@ fa = FaceAlignment(LandmarksType._2D, flip_input=False, device="cpu")
 DET_BATCH = 1
 DET_STEP = 3      # detect every N frames, interpolate the rest
 DET_SCALE = 0.5   # run detection at half resolution, then map the box back
+MOTION_THR = 0.02 # box motion (fraction of face width per frame) that counts as a turn
+MOTION_RADIUS = 4 # frames re-detected on each side of a fast-motion segment
+SMOOTH_K_SLOW = 5 # median window for static segments
+SMOOTH_K_FAST = 3 # shorter window used while the head is moving
 
 
 def read_imgs(img_list):
@@ -85,16 +92,49 @@ def _fill_and_interp(known, n):
     return [(int(round(a)), int(round(b)), int(round(c)), int(round(d))) for a, b, c, d in stacked]
 
 
-def _smooth(coords, k=5):
-    """Temporal median filter over the box coordinates."""
+def _motion(coords):
+    """Per-frame box motion, normalised by the face width.
+
+    Returns an array whose i-th entry is the centre displacement between frame
+    i-1 and frame i divided by the box width, i.e. roughly "how many face
+    widths per frame the head is travelling".
+    """
+    arr = np.array(coords, dtype=np.float32)
+    cx = (arr[:, 0] + arr[:, 2]) / 2.0
+    cy = (arr[:, 1] + arr[:, 3]) / 2.0
+    width = np.maximum(arr[:, 2] - arr[:, 0], 1.0)
+    disp = np.zeros(len(arr), dtype=np.float32)
+    disp[1:] = np.hypot(np.diff(cx), np.diff(cy))
+    # Box size changes (zoom in/out) also shift the jaw, so fold them in.
+    height = np.maximum(arr[:, 3] - arr[:, 1], 1.0)
+    size = np.zeros(len(arr), dtype=np.float32)
+    size[1:] = np.abs(np.diff(height)) / height[1:]
+    return np.maximum(disp / width, size)
+
+
+def _smooth(coords, k=SMOOTH_K_SLOW, motion=None, thr=MOTION_THR):
+    """Motion-adaptive temporal median filter over the box coordinates.
+
+    A long window removes jitter on static frames, but it also makes the box
+    trail the face during quick head turns, which shows up as a mouth that no
+    longer sits on the lips. Fast frames therefore use a shorter window.
+    """
     if not coords:
         return coords
     arr = np.array(coords, dtype=np.float32)
-    k = min(k, len(arr) if len(arr) % 2 else len(arr) - 1) or 1
-    pad = k // 2
-    padded = np.pad(arr, ((pad, pad), (0, 0)), mode="edge")
-    smooth = np.stack([np.median(padded[i:i + k], axis=0) for i in range(len(arr))])
-    return [tuple(int(round(v)) for v in row) for row in smooth]
+    n = len(arr)
+    if motion is None:
+        motion = np.zeros(n, dtype=np.float32)
+    out = np.empty_like(arr)
+    for i in range(n):
+        k_i = SMOOTH_K_FAST if motion[i] > thr else k
+        pad = k_i // 2
+        lo, hi = i - pad, i + pad + 1
+        window = arr[max(lo, 0):min(hi, n)]
+        # Mirror the edges so short clips still get a full window.
+        window = np.pad(window, ((max(0, -lo), max(0, hi - n)), (0, 0)), mode="edge")
+        out[i] = np.median(window, axis=0)
+    return [tuple(int(round(v)) for v in row) for row in out]
 
 
 def get_bbox_range(img_list, upperbondrange=0):
@@ -120,9 +160,31 @@ def get_landmark_and_bbox(img_list, upperbondrange=0, detect_step=DET_STEP):
     known = {i: b for i, b in dets.items() if b is not None}
     missing = len(dets) - len(known)
     coords_list = _fill_and_interp(known, n)
-    coords_list = _smooth(coords_list)
 
-    print(f"Total frame:「{n}」 sampled={len(idxs)} missed={missing} (interpolated) bbox_shift={upperbondrange}")
+    # Dense refinement pass: interpolated boxes lag behind a rotating head, so
+    # the frames around a turn are re-detected instead of interpolated.
+    motion = _motion(coords_list)
+    fast_frames = np.where(motion > MOTION_THR)[0]
+    refined = 0
+    if len(fast_frames):
+        dense = set()
+        for i in fast_frames:
+            lo = max(0, int(i) - MOTION_RADIUS)
+            hi = min(n, int(i) + MOTION_RADIUS + 1)
+            dense.update(range(lo, hi))
+        dense = sorted(dense - set(known.keys()))
+        if dense:
+            print(f"  refining {len(dense)} frames around {len(fast_frames)} fast-motion frames", flush=True)
+            extra = _detect_batch(frames, dense, upperbondrange)
+            known.update({i: b for i, b in extra.items() if b is not None})
+            coords_list = _fill_and_interp(known, n)
+            motion = _motion(coords_list)
+            refined = len(dense)
+    coords_list = _smooth(coords_list, motion=motion, thr=MOTION_THR)
+    fast = int(np.sum(motion > MOTION_THR))
+
+    print(f"Total frame:「{n}」 sampled={len(idxs)} missed={missing} refined={refined} "
+          f"fast_frames={fast} (interpolated) bbox_shift={upperbondrange}")
     return coords_list, frames
 
 

@@ -107,6 +107,37 @@ class VAE():
         image = image[...,::-1] # RGB to BGR
         return image
     
+    def _to_batch_tensor(self, imgs, half_mask=False):
+        """Stack a list of BGR uint8 crops into one [N,3,H,W] tensor in [0,1].
+
+        The mask is applied in [0,1] space, before normalisation, exactly like
+        ``preprocess_img``. Masking after the normalise step leaves the covered
+        area at 0 (mid grey) instead of -1 (black), and the U-Net then keeps
+        that grey patch, so the lower face comes out flat.
+        """
+        arr = np.stack([cv2.cvtColor(cv2.resize(im, (self._resized_img, self._resized_img),
+                                                 interpolation=cv2.INTER_LANCZOS4),
+                                    cv2.COLOR_BGR2RGB) for im in imgs])
+        x = torch.from_numpy(arr).permute(0, 3, 1, 2).float().div_(255.0)
+        if half_mask:
+            x = x * (self._mask_tensor.view(1, 1, self._resized_img, self._resized_img) > 0.5)
+        x = self.transform(x)
+        return x.to(self.vae.device)
+
+    def get_latents_for_unet_batch(self, imgs, half_mask=True):
+        """Batched version of get_latents_for_unet.
+
+        Encodes a whole chunk of face crops with two VAE forward passes
+        (masked and reference) instead of two per frame, which removes the
+        dominant cost of the latent pre-computation stage.
+        """
+        masked_image = self._to_batch_tensor(imgs, half_mask=half_mask)
+        ref_image = self._to_batch_tensor(imgs)
+        with torch.inference_mode():
+            masked_latents = self.encode_latents(masked_image)
+            ref_latents = self.encode_latents(ref_image)
+        return torch.cat([masked_latents, ref_latents], dim=1)
+
     def get_latents_for_unet(self,img):
         """
         Prepare latent variables for a U-Net model.

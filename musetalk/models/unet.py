@@ -41,11 +41,17 @@ class UNet():
             self.device = device
         else:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        weights = torch.load(model_path, weights_only=False) if torch.cuda.is_available() else torch.load(model_path, map_location=self.device, weights_only=False)
+        # Load the checkpoint on the host: pulling it straight onto the device
+        # leaves a second full-size copy alive in the MPS allocator on top of
+        # the model itself, which roughly doubles the resident weight footprint.
+        weights = torch.load(model_path, map_location="cpu", weights_only=False)
         self.model.load_state_dict(weights)
+        del weights
         if use_float16:
             self.model = self.model.half()
         self.model.to(self.device)
+        if self.device.type == "mps":
+            torch.mps.empty_cache()
     
 if __name__ == "__main__":
     unet = UNet()

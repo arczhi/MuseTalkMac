@@ -1,4 +1,5 @@
 import os
+import time
 import cv2
 import math
 import copy
@@ -27,23 +28,37 @@ def fast_check_ffmpeg():
     except:
         return False
 
-@torch.no_grad()
-def auto_batch_size(batch_size):
-    """Cap the batch size on machines with limited unified memory.
+def _pick_dtype(name, device, auto_default):
+    """Resolve auto/fp32/fp16 into a torch dtype for this device."""
+    if name == "fp32":
+        return torch.float32
+    if name == "fp16":
+        return torch.float16
+    # auto: only Apple GPUs default to half precision
+    return auto_default if device.type == "mps" else torch.float32
 
-    Model weights alone are ~3.6 GB in fp32, and MPS allocations count against
-    the same pool as the OS. On machines below 24 GB, batch 8 can push the
-    working set close to the wired-memory limit, so fall back to batch 4.
+
+def auto_batch_size(batch_size, fp16=False):
+    """Pick a batch size from the remaining unified memory.
+
+    Measured on an M5/32 GB machine, 16 frames per batch is no faster than 8
+    (the GPU is already saturated) while the MPS high-water mark grows by ~4 GiB,
+    so 8 stays the default; 16 GB machines drop to 4.
     """
     try:
         total_bytes = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]).strip())
     except Exception:
-        return batch_size
+        return batch_size if batch_size > 0 else 8
     total_gb = total_bytes / float(1024 ** 3)
-    if total_gb < 24 and batch_size > 4:
-        print(f"[mem guard] {total_gb:.0f} GB unified memory: batch_size {batch_size} -> 4")
-        return 4
-    return batch_size
+    if batch_size > 0:
+        suggested = batch_size
+    elif fp16:
+        suggested = 8 if total_gb >= 24 else 4
+    else:
+        suggested = 8 if total_gb >= 24 else 4
+    print(f"[batch] {total_gb:.0f} GB unified memory, {'fp16' if fp16 else 'fp32'} -> batch {suggested}")
+    return suggested
+
 
 def main(args):
     # Configure ffmpeg path
@@ -69,22 +84,34 @@ def main(args):
         unet_config=args.unet_config,
         device=device
     )
-    timesteps = torch.tensor([0], device=device)
-
-    # Convert models to half precision if float16 is enabled
+    # Precision policy. fp16 roughly doubles Apple-GPU throughput and halves the
+    # weight footprint on MPS.
     if args.use_float16:
-        pe = pe.half()
-        vae.vae = vae.vae.half()
-        unet.model = unet.model.half()
-    
-    # Move models to specified device
+        unet_dtype = vae_dtype = torch.float16
+    else:
+        unet_dtype = _pick_dtype(args.precision, device, torch.float16)
+        # fp16 decode was verified against the fp32 reference at 45.7 dB PSNR,
+        # so half precision is the default for the VAE as well.
+        vae_dtype = _pick_dtype(args.vae_precision, device, torch.float16)
+
+    # Positional encoding stays fp32 and its output is cast per batch, so the
+    # sinusoidal table keeps full precision.
     pe = pe.to(device)
-    vae.vae = vae.vae.to(device)
-    unet.model = unet.model.to(device)
+    unet.model = unet.model.to(device).to(unet_dtype)
+    vae.vae = vae.vae.to(device).to(vae_dtype)
+    if device.type == "mps":
+        # The fp32 master copy created by the casts above is still cached.
+        torch.mps.empty_cache()
+    print(f"[precision] unet={unet_dtype} vae={vae_dtype} device={device}")
+    def _mem(tag):
+        if device.type == "mps":
+            print(f"[mem] {tag}: {torch.mps.driver_allocated_memory() / 2**30:.2f} GiB")
+    _mem("weights loaded")
+    timesteps = torch.tensor([0], device=device, dtype=unet_dtype)
         
     # Initialize audio processor and Whisper model
     audio_processor = AudioProcessor(feature_extractor_path=args.whisper_dir)
-    weight_dtype = unet.model.dtype
+    weight_dtype = unet_dtype
     whisper = WhisperModel.from_pretrained(args.whisper_dir)
     whisper = whisper.to(device=device, dtype=weight_dtype).eval()
     whisper.requires_grad_(False)
@@ -183,8 +210,9 @@ def main(args):
             
             print(f"Number of frames: {len(frame_list)}")         
             
-            # Process each frame
-            input_latent_list = []
+            # Latent pre-computation, chunked: two VAE passes per chunk instead
+            # of two per frame.
+            crops = []
             for bbox, frame in zip(coord_list, frame_list):
                 if bbox == coord_placeholder:
                     continue
@@ -192,10 +220,16 @@ def main(args):
                 if args.version == "v15":
                     y2 = y2 + args.extra_margin
                     y2 = min(y2, frame.shape[0])
-                crop_frame = frame[y1:y2, x1:x2]
-                crop_frame = cv2.resize(crop_frame, (256,256), interpolation=cv2.INTER_LANCZOS4)
-                latents = vae.get_latents_for_unet(crop_frame)
+                crops.append(frame[y1:y2, x1:x2])
+
+            t_latent = time.time()
+            input_latent_list = []
+            for i in range(0, len(crops), args.encode_batch):
+                latents = vae.get_latents_for_unet_batch(crops[i:i + args.encode_batch])
                 input_latent_list.append(latents)
+            input_latent_list = [t.unsqueeze(0) for chunk in input_latent_list for t in chunk]
+            print(f"[latent] {len(crops)} crops encoded in {time.time() - t_latent:.1f}s")
+            _mem("after latent")
         
             # Smooth first and last frames
             frame_list_cycle = frame_list + frame_list[::-1]
@@ -204,8 +238,19 @@ def main(args):
             
             # Batch inference
             print("Starting inference")
+            n_video = len(frame_list)
             video_num = len(whisper_chunks)
-            batch_size = auto_batch_size(args.batch_size)
+            # Audio is often a frame or two shorter than the video (rounding in
+            # the audio padding). Keep generating a visual for every video frame
+            # instead of letting the tail repeat the previous image.
+            if video_num < n_video:
+                pad = n_video - video_num
+                if isinstance(whisper_chunks, torch.Tensor):
+                    whisper_chunks = torch.cat([whisper_chunks, whisper_chunks[-1:].repeat(pad, *([1] * (whisper_chunks.dim() - 1)))])
+                else:
+                    whisper_chunks = list(whisper_chunks) + [whisper_chunks[-1]] * pad
+                video_num = n_video
+            batch_size = auto_batch_size(args.batch_size, fp16=(unet_dtype == torch.float16))
             gen = datagen(
                 whisper_chunks=whisper_chunks,
                 vae_encode_latents=input_latent_list_cycle,
@@ -218,14 +263,23 @@ def main(args):
             total = int(np.ceil(float(video_num) / batch_size))
             
             # Execute inference
+            t_infer = time.time()
             for i, (whisper_batch, latent_batch) in enumerate(tqdm(gen, total=total)):
-                audio_feature_batch = pe(whisper_batch)
-                latent_batch = latent_batch.to(dtype=unet.model.dtype)
-                
-                pred_latents = unet.model(latent_batch, timesteps, encoder_hidden_states=audio_feature_batch).sample
-                recon = vae.decode_latents(pred_latents)
+                audio_feature_batch = pe(whisper_batch).to(unet_dtype)
+                latent_batch = latent_batch.to(device=device, dtype=unet_dtype)
+
+                with torch.inference_mode():
+                    pred_latents = unet.model(latent_batch, timesteps, encoder_hidden_states=audio_feature_batch).sample
+                    recon = vae.decode_latents(pred_latents)
                 for res_frame in recon:
                     res_frame_list.append(res_frame)
+                # Release per-batch MPS buffers: without this the allocator high-water
+                # mark keeps growing and the job ends up paging against swap.
+                del pred_latents, recon, audio_feature_batch, latent_batch
+                if device.type == "mps":
+                    torch.mps.empty_cache()
+            print(f"[infer] {total} batches in {time.time() - t_infer:.1f}s ({total * batch_size / max(time.time() - t_infer, 1e-6):.2f} frames/s)")
+            _mem("after infer")
             
             # Pad generated images to original video size
             print("Padding generated images to original video size")
@@ -289,6 +343,7 @@ def main(args):
                     
             print(f"Results saved to {output_vid_name}")
         except Exception as e:
+            import traceback; traceback.print_exc()
             print("Error occurred during processing:", e)
 
 if __name__ == "__main__":
@@ -306,7 +361,14 @@ if __name__ == "__main__":
     parser.add_argument("--fps", type=int, default=25, help="Video frames per second")
     parser.add_argument("--audio_padding_length_left", type=int, default=2, help="Left padding length for audio")
     parser.add_argument("--audio_padding_length_right", type=int, default=2, help="Right padding length for audio")
-    parser.add_argument("--batch_size", type=int, default=8, help="Batch size for inference")
+    parser.add_argument("--batch_size", type=int, default=0,
+                        help="Frames per inference batch; 0 picks a value from unified memory")
+    parser.add_argument("--precision", default="auto", choices=["auto", "fp32", "fp16"],
+                        help="UNet precision; auto selects fp16 on Apple GPUs")
+    parser.add_argument("--vae_precision", default="auto", choices=["auto", "fp32", "fp16"],
+                        help="VAE precision; auto keeps fp32 on MPS")
+    parser.add_argument("--encode_batch", type=int, default=8,
+                        help="Face crops per VAE encode chunk")
     parser.add_argument("--output_vid_name", type=str, default=None, help="Name of output video file")
     parser.add_argument("--use_saved_coord", action="store_true", help='Use saved coordinates to save time')
     parser.add_argument("--saved_coord", action="store_true", help='Save coordinates for future use')
