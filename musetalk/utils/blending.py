@@ -32,7 +32,24 @@ def face_seg(image, mode="raw", fp=None):
     return seg_image
 
 
-def get_image(image, face, face_box, upper_boundary_ratio=0.5, expand=1.5, mode="raw", fp=None):
+def _sharpen_masked(face_rgb, mask_np, amount):
+    """Unsharp-mask the generated pixels that will actually be pasted.
+
+    The 256 px VAE bottleneck leaves lips soft, and soft lips read as
+    "deforming" once they move. A small unsharp pass restores the lip edge
+    without touching the pixels that stay from the source frame.
+    """
+    if amount <= 0:
+        return face_rgb
+    soft = cv2.GaussianBlur(face_rgb, (0, 0), 2.6)
+    sharp = cv2.addWeighted(face_rgb, 1.0 + amount, soft, -amount, 0)
+    weight = np.clip(mask_np / 255.0, 0.0, 1.0)[..., None]
+    out = face_rgb.astype(np.float32) * (1 - weight) + sharp.astype(np.float32) * weight
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def get_image(image, face, face_box, upper_boundary_ratio=0.5, expand=1.5, mode="raw", fp=None,
+              sharpen=0.0, prev_face=None, smooth=0.0):
     """
     Paste the generated face back onto the original frame and blend it in.
 
@@ -80,7 +97,7 @@ def get_image(image, face, face_box, upper_boundary_ratio=0.5, expand=1.5, mode=
     rows = np.arange(height, dtype=np.float32)
     ramp = np.clip((rows - (top_boundary - ramp_h)) / float(2 * ramp_h), 0.0, 1.0)
     mask_np = mask_np * ramp[:, None]
-    modified_mask_image = Image.fromarray(mask_np.astype(np.uint8))
+    modified_mask_image = Image.fromarray(np.clip(mask_np, 0, 255).astype(np.uint8))
     
     
     # blur the mask so the seam is soft
@@ -89,13 +106,35 @@ def get_image(image, face, face_box, upper_boundary_ratio=0.5, expand=1.5, mode=
     #mask_array = np.array(modified_mask_image)
     mask_image = Image.fromarray(mask_array)  # back to PIL
     
+    # MuseTalk has no temporal model, so the mouth can pop between raw shapes
+    # from one frame to the next. A light blend with the previous generated
+    # crop (inside the mask only) damps that pop without touching the source.
+    if prev_face is not None and smooth > 0:
+        prev_np = np.array(prev_face)
+        cur = np.array(face).astype(np.float32)
+        if prev_np.shape == cur.shape:
+            # Weight lives in the generated-crop space, so reuse the face part
+            # of the parsing mask and soften it.
+            weight_map = np.array(mask_small.resize((cur.shape[1], cur.shape[0])), dtype=np.float32)
+            weight_map = cv2.GaussianBlur(weight_map, (0, 0), 3.0)
+            # Only the lower half of the crop is damped: above the mouth the
+            # previous crop would smear blinks and gaze.
+            h = cur.shape[0]
+            rows = np.arange(h, dtype=np.float32)
+            vramp = np.clip((rows - 0.38 * h) / (0.12 * h), 0.0, 1.0)
+            weight = (weight_map / 255.0 * vramp[:, None] * smooth)[..., None]
+            mixed = cur * (1 - weight) + prev_np.astype(np.float32) * weight
+            face = Image.fromarray(np.clip(mixed, 0, 255).astype(np.uint8))
+
     # The generated crop and the source frame usually differ slightly in tone,
     # which makes the pasted patch visible. Match the generated region to the
-    # original in LAB space (statistics taken inside the mask only) first.
+    # original in LAB space (statistics taken inside the mask only) first, then
+    # sharpen the pasted area only, which keeps the source pixels untouched.
     face_np = np.array(face)
     ref_np = np.array(body.crop((x, y, x1, y1)))
-    if face_np.shape[:2] == ref_np.shape[:2] and mask_np.shape[:2] == face_np.shape[:2]:
-        use = mask_np > 20
+    mask_face = np.asarray(mask_small, dtype=np.float32)  # mask in face-crop space
+    if face_np.shape[:2] == ref_np.shape[:2] and mask_face.shape[:2] == face_np.shape[:2]:
+        use = mask_face > 20
         if use.sum() > 1000:
             face_lab = cv2.cvtColor(face_np, cv2.COLOR_RGB2LAB).astype(np.float32)
             ref_lab = cv2.cvtColor(ref_np, cv2.COLOR_RGB2LAB).astype(np.float32)
@@ -106,7 +145,10 @@ def get_image(image, face, face_box, upper_boundary_ratio=0.5, expand=1.5, mode=
                 scale = float(dst.std()) / src_std
                 scale = min(max(scale, 0.7), 1.4)
                 face_lab[..., c] = (face_lab[..., c] - src.mean()) * scale + dst.mean()
-            face = Image.fromarray(np.clip(cv2.cvtColor(face_lab, cv2.COLOR_LAB2RGB), 0, 255).astype(np.uint8))
+            face_lab = np.clip(face_lab, 0, 255).astype(np.uint8)
+            face_rgb = cv2.cvtColor(face_lab, cv2.COLOR_LAB2RGB)
+            face_rgb = _sharpen_masked(face_rgb, mask_face, sharpen)
+            face = Image.fromarray(face_rgb)
 
     # paste the generated face into the expanded crop
     face_large.paste(face, (x - x_s, y - y_s, x1 - x_s, y1 - y_s))

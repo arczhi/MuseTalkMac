@@ -128,3 +128,40 @@ Output is written to `<result_dir>/<version>/<video_basename>_<audio_basename>.m
 Expect roughly 0.15 s per output frame for the UNet/VAE stage (about 6.7 frames/s) and
 about 0.5 s per frame end-to-end including detection, blending and encoding on an M5
 with the default fp16 settings.
+
+## Mouth stability and detail (v15 blending)
+
+The v15 face is generated at 256x256 and pasted back into the full frame, so the mouth only
+occupies a handful of latent cells. Two artefacts follow from that: the lip edge goes soft
+(as if the mouth were deforming while it moves), and because MuseTalk has no temporal model
+the raw mouth shape pops between neighbouring frames. The blending stage addresses both.
+
+- `--temporal_smooth` (default `0.18`) blends the current generated crop with the previous
+  one inside the parsing mask, weighting only the lower part of the crop so blinks and gaze
+  in the upper face stay crisp. This damps frame-to-frame popping in the mouth without
+  touching the source pixels outside the mask.
+- `--sharpen` (default `0.45`) applies an unsharp mask (sigma 2.6) to the generated pixels
+  that are actually pasted. The weight comes from the parsing mask in face-crop space, so
+  the untouched source pixels keep their original noise and texture.
+- The LAB colour match and the sharpening both read the mask in *face-crop* space now. The
+  previous code compared it against the expanded paste mask, the size check never passed and
+  the whole colour/sharpening stage silently did nothing on MPS runs.
+- The LAB statistics are restored to 8-bit before `cvtColor(LAB2RGB)`: OpenCV expects 0..255
+  encoded LAB for `uint8` and 0..100 / -127..127 for `float32`, so passing the float32 form
+  produced a black patch whenever the stage did run.
+
+Measured on the same 241-frame 720x1280 clip (24 fps, batch 8, fp16):
+
+| Variant | lip Laplacian variance (mean / median) | jaw brightness | PSNR vs previous build |
+| --- | --- | --- | --- |
+| previous build | 65.5 / 27.2 | 92.7 | - |
+| temporal 0.18 + sharpen 0.45 | 72.3 / 32.4 | 92.5 | 41.1 dB mean, 40.1 dB min |
+
+Lip detail is about 10% crisper while the colour statistics stay unchanged and the frame
+still differs only inside the mouth region. Speed is not affected (6.5-6.7 frames/s for the
+UNet/VAE stage, peak footprint unchanged at ~8.3 GB).
+
+A lip-only paste mode was prototyped and dropped: pasting the lip classes alone leaves the
+jaw from the source frame, so the mouth shape no longer matches the chin and reads as a
+sticker. Restricting the blend with an extra lower-face ellipse was also dropped, because
+its edge showed up as a rectangle on the cheek during head turns.

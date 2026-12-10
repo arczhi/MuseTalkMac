@@ -10,6 +10,7 @@ import pickle
 import argparse
 import numpy as np
 import subprocess
+from PIL import Image
 from tqdm import tqdm
 from omegaconf import OmegaConf
 from transformers import WhisperModel
@@ -260,6 +261,7 @@ def main(args):
             )
             
             res_frame_list = []
+            prev_face = None
             total = int(np.ceil(float(video_num) / batch_size))
             
             # Execute inference
@@ -296,7 +298,11 @@ def main(args):
                 try:
                     crop = cv2.resize(res_frame.astype(np.uint8), (x2-x1, y2-y1))
                     if args.version == "v15":
-                        combine_frame = get_image(ori_frame, crop, [x1, y1, x2, y2], mode=args.parsing_mode, fp=fp)
+                        combine_frame = get_image(ori_frame, crop, [x1, y1, x2, y2],
+                                                  mode=args.parsing_mode, fp=fp,
+                                                  sharpen=args.sharpen,
+                                                  prev_face=prev_face, smooth=args.temporal_smooth)
+                        prev_face = Image.fromarray(crop[:, :, ::-1].copy())
                     else:
                         combine_frame = get_image(ori_frame, crop, [x1, y1, x2, y2], fp=fp)
                 except Exception as e:
@@ -374,6 +380,10 @@ if __name__ == "__main__":
     parser.add_argument("--saved_coord", action="store_true", help='Save coordinates for future use')
     parser.add_argument("--use_float16", action="store_true", help="Use float16 for faster inference")
     parser.add_argument("--parsing_mode", default='jaw', help="Face blending parsing mode")
+    parser.add_argument("--temporal_smooth", type=float, default=0.18,
+                        help="Blend weight towards the previous generated crop inside the mask (0 disables)")
+    parser.add_argument("--sharpen", type=float, default=0.45,
+                        help="Unsharp amount applied to the generated mouth area before blending")
     parser.add_argument("--left_cheek_width", type=int, default=90, help="Width of left cheek region")
     parser.add_argument("--right_cheek_width", type=int, default=90, help="Width of right cheek region")
     parser.add_argument("--version", type=str, default="v15", choices=["v1", "v15"], help="Model version to use")
